@@ -113,7 +113,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const E = {};
     [
         'startButton', 'midiFileInput', 'trackSelect', 'partSelect', 'splitInput', 'splitLabel',
-        'accompanimentCheck', 'noteLabelSelect', 'tempoModeSelect', 'bpmInput', 'speedSlider', 'speedDisplay',
+        'accompanimentCheck', 'waitStartCheck', 'stepCheck', 'noteLabelSelect', 'tempoModeSelect', 'bpmInput', 'speedSlider', 'speedDisplay',
         'loopCheck', 'loopFrom', 'loopTo', 'latencyInput', 'calibrateBtn', 'instrumentSelect',
         'volumeSlider', 'scoreDisplay', 'missDisplay', 'extraDisplay', 'timeDisplay', 'tempoDisplay',
         'feedbackDisplay', 'resultsPanel', 'statsDisplay', 'playBtn', 'pauseBtn', 'stopBtn',
@@ -430,10 +430,24 @@ document.addEventListener('DOMContentLoaded', () => {
     // === ЦИКЛ ОНОВЛЕННЯ (падіння нот, таймер, пропуски) ===
     function tick() {
         rafId = requestAnimationFrame(tick);
-        const now = Tone.Transport.seconds;
+        let now = Tone.Transport.seconds;
 
         if (session && session.state !== 'done') {
             const s = session;
+
+            // Покроковий режим: пісня стоїть на ноті, яка дійшла до лінії удару, поки її не натиснуть
+            if (s.step && s.state !== 'waiting') {
+                if (!s.blocked) {
+                    s.blocked = s.items.find((it) => it.expect && it.status === 'pending' && it.t <= now + 0.005) || null;
+                    if (s.blocked) synth?.releaseAll();
+                }
+                if (s.blocked) {
+                    if (Tone.Transport.state === 'started') Tone.Transport.pause();
+                    Tone.Transport.seconds = s.blocked.t;
+                    now = s.blocked.t;
+                }
+            }
+
             E.timeDisplay.textContent = fmtTime(now - s.lead);
 
             for (const it of s.items) {
@@ -441,6 +455,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     it.el = makeNoteEl(it);
                 }
                 if (it.el) {
+                    it.el.classList.toggle('blocked', it === s.blocked);
                     const progress = (now - (it.t - s.lead)) / s.lead;
                     it.el.style.top = (progress * CONTAINER_H - it.h) + 'px';
                     if (now > it.t + it.d + 0.5) {
@@ -450,7 +465,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            if (s.mode === 'practice' && s.state === 'playing') {
+            if (s.mode === 'practice' && s.state === 'playing' && !s.step) {
                 for (const it of s.items) {
                     if (it.expect && it.status === 'pending' && now > it.t + WINDOW) {
                         it.status = 'miss';
@@ -485,10 +500,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         session = s;
+        s.step = mode === 'practice' && E.stepCheck.checked;
+        s.blocked = null;
+        const waiting = mode === 'practice' && E.waitStartCheck.checked;
+        s.state = waiting ? 'waiting' : 'playing';
         Tone.Transport.stop();
         Tone.Transport.cancel();
         if (clearResults) E.resultsPanel.innerHTML = '';
-        Tone.Transport.start();
+        if (!waiting) Tone.Transport.start();
         updateLive();
         updateButtons();
     }
@@ -687,12 +706,12 @@ document.addEventListener('DOMContentLoaded', () => {
             E.saveMidiBtn.disabled = true;
             return;
         }
-        E.recBtn.disabled = st === 'playing' || st === 'paused';
+        E.recBtn.disabled = st === 'playing' || st === 'paused' || st === 'waiting';
         E.saveMidiBtn.disabled = recordedEvents.length === 0;
-        E.playBtn.disabled = !hasMidi || st === 'playing';
+        E.playBtn.disabled = !hasMidi || st === 'playing' || st === 'waiting';
         E.playBtn.textContent = st === 'paused' ? 'Продовжити' : 'Play';
         E.pauseBtn.disabled = st !== 'playing';
-        E.stopBtn.disabled = st !== 'playing' && st !== 'paused';
+        E.stopBtn.disabled = st !== 'playing' && st !== 'paused' && st !== 'waiting';
     }
 
     // === ОБРОБКА НОТ (MIDI, клавіатура, запис, калібрування) ===
@@ -700,6 +719,24 @@ document.addEventListener('DOMContentLoaded', () => {
         const s = session;
         if (!s || s.mode !== 'practice' || s.state !== 'playing') return;
         const now = Tone.Transport.seconds - getLatency();
+
+        // Покроковий режим: чекаємо саме тієї ноти, що стоїть на лінії удару
+        if (s.step && s.blocked) {
+            if (midi !== s.blocked.midi) return;
+            const b = s.blocked;
+            b.status = 'hit';
+            b.err = 0;
+            b.userT = now;
+            b.grade = 'perfect';
+            b.points = POINTS.perfect;
+            s.score += b.points;
+            paintNote(b, 'hit');
+            s.blocked = null;
+            flash('Так! +100', 'perfect');
+            updateLive();
+            if (Tone.Transport.state !== 'started') Tone.Transport.start();
+            return;
+        }
 
         let best = null;
         let bestDist = Infinity;
@@ -710,6 +747,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (!best) {
+            // Натискання на ноту невибраної руки/доріжки не є помилкою:
+            // вона просто не рахується (ні як зайва, ні як пропущена)
+            const otherHand = s.items.some((it) => !it.expect && it.midi === midi && Math.abs(now - it.t) <= WINDOW);
+            if (otherHand) {
+                flash('Не вибрана рука', '');
+                return;
+            }
+            // У покроковому режимі помилкові натискання не рахуються
+            if (s.step) return;
             s.extra++;
             flash('Зайва нота', 'bad');
             updateLive();
@@ -750,6 +796,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (isRecording) {
             recordedEvents.push({ type: 'noteOn', note: midi, t: Tone.now(), vel: Math.round(velocity * 127) });
+            return;
+        }
+        if (session && session.state === 'waiting') {
+            // Перше натискання тільки запускає пісню і не рахується
+            session.state = 'playing';
+            Tone.Transport.start();
+            updateButtons();
             return;
         }
         if (calibration) calibrationHit(Tone.now());
